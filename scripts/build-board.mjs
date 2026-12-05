@@ -71,12 +71,31 @@ const dayOf = (expSec) => dayKey(expSec * 1000 - ROUND); // a round belongs to t
 // ---------- window ----------
 const cfg = JSON.parse(await readFile(CONFIG, "utf8"));
 const now = Date.now();
-// A competition is an event switched on in config.json ("event": { "enabled": true, ... } plus start/end, UTC).
-// The daily statistics always cover the last `windowDays`; while a competition is set, the window also reaches back to
-// its start, so its whole run stays in the record. The competition gets its own ranking (`event` in days.json).
-const event = cfg.event && cfg.event.enabled && cfg.start ? cfg.event : null;
-const evStart = event ? Date.parse(cfg.start) : null;
-const evEnd = event && cfg.end ? Date.parse(cfg.end) : Infinity;
+// The competition followed is XO's own Pulse contest (GET /contests, products "pulse"): the live one, else the next to
+// start. The daily statistics always cover the last `windowDays`; while a contest is followed, the window also reaches
+// back to its start, so its whole run stays in the record. It gets its own ranking (`event` in days.json). Once a contest
+// has been worked out after its end it is kept as it was (state.events) and the window lets go of it.
+// config.json "event" (with start/end) is the older way to set one; it is still followed until it is kept.
+let hub = null;
+try {
+  const d = await getJSON(`${API}/contests`);
+  if (d && Array.isArray(d.items)) hub = d.items.filter((c) => (c.products || []).includes("pulse") && !c.cancelled).map((c) => ({
+    slug: c.slug, name: c.name, description: c.description, hubSection: c.hubSection, status: c.status, featured: c.featured, objective: c.objective, scopeLabel: c.scopeLabel,
+    scopePath: c.scopePath, products: c.products, participantCount: c.participantCount, budgetCp: c.budgetCp, budgetUsdc: c.budgetUsdc, marketCount: c.marketCount,
+    start: Date.parse(c.startAt), end: Date.parse(c.endAt), thumbs: (c.marketThumbnails || []).slice(0, 3),
+  }));
+} catch (e) { if (e.message && e.message.startsWith("Blocked")) throw e; console.log("contest list skipped:", e.message); }
+let kept = {};
+try { kept = JSON.parse(await readFile(STATE, "utf8")).events || {}; } catch (e) { if (e.code !== "ENOENT") throw e; }
+const open = (hub || []).filter((c) => !kept[c.slug]);
+const followed = open.filter((c) => now >= c.start && now < c.end).sort((a, b) => a.end - b.end)[0] // live, ending soonest
+  || open.filter((c) => now < c.start).sort((a, b) => a.start - b.start)[0] // else the next to start
+  || open.filter((c) => now >= c.end && now < c.end + 6 * 36e5).sort((a, b) => b.end - a.end)[0] // else one that just ended, to finish it
+  || null;
+const legacy = cfg.event && cfg.event.enabled && cfg.start && !kept[cfg.event.slug] ? cfg.event : null;
+const event = followed ? { name: followed.name, slug: followed.slug, url: `https://app.xo.market/contests/${followed.slug}`, prizes: null } : legacy;
+const evStart = followed ? followed.start : legacy ? Date.parse(cfg.start) : null;
+const evEnd = followed ? followed.end : legacy && cfg.end ? Date.parse(cfg.end) : event ? Infinity : Infinity;
 if (Number.isNaN(evStart) || Number.isNaN(evEnd)) throw new Error("config.json: start/end must be ISO dates or null");
 const start = Math.min(now - (cfg.windowDays || 7) * DAY, event ? evStart : Infinity);
 const end = Infinity;
@@ -96,7 +115,13 @@ const inEvent = (exp) => !!event && exp - ROUND >= evStart && exp <= evEnd;
 let state = { from: start, scanned: 0, users: {}, rounds: {}, days: {}, meta: {} };
 try { state = { ...state, ...JSON.parse(await readFile(STATE, "utf8")) }; } catch (e) { if (e.code !== "ENOENT") throw e; }
 const FULL = !!process.env.FULL || start < state.from - ROUND; // the window now starts before what we have
-if (FULL) state = { from: start, scanned: 0, users: {}, rounds: {}, days: state.days, meta: state.meta }; // the day record survives a rebuild
+if (FULL) state = { from: start, scanned: 0, users: {}, rounds: {}, days: state.days, meta: state.meta, events: state.events, official: state.official, officialSlug: state.officialSlug, board: state.board, cvol: state.cvol }; // the day record and the kept contests survive a rebuild
+state.events ??= {};
+// XO's board, the score record and the volume estimates belong to one contest: a new one starts them afresh
+if (event && event.slug && state.officialSlug !== event.slug) {
+  if (state.officialSlug || !legacy) { state.official = {}; state.board = null; state.cvol = {}; }
+  state.officialSlug = event.slug;
+}
 const user = (name) => (state.users[name.toLowerCase()] ??= { u: name, a: "", v: 0, c: "", p: 0, r: {}, f: {} });
 
 // write to a temp file and rename, so an interrupted write can't truncate the data
@@ -204,7 +229,8 @@ console.log(`Refreshing ${todo.length} of ${Object.keys(state.users).length} tra
 let done = 0;
 await pool(todo, 4, async (k) => {
   await refresh(k, FULL);
-  if (++done % 200 === 0) { console.log(`…${done} traders`); await write(STATE, state); }
+  if (++done % 200 === 0) { console.log(`…${done} traders`); if (hub) state.hub = hub;
+await write(STATE, state); }
 });
 
 // ---------- 4. drop what has left the window ----------
@@ -337,7 +363,7 @@ if (comp && event.slug) {
       const keep = (o, keys) => Object.fromEntries(keys.filter((k) => o[k] !== undefined).map((k) => [k, o[k]]));
       state.board = {
         updatedAt: now,
-        detail: detail ? keep(detail, ["budgetCp", "budgetUsdc", "participantCount", "prizeBands", "minQualifyingVolumeUsdc", "minTradeUsdc", "eligibility"]) : state.board?.detail ?? null,
+        detail: detail ? keep(detail, ["objective", "scopeLabel", "scopePath", "products", "description", "budgetCp", "budgetUsdc", "participantCount", "prizeBands", "minQualifyingVolumeUsdc", "minTradeUsdc", "eligibility"]) : state.board?.detail ?? null,
         items: items.map((it) => keep(it, ["username", "profilePictureUrl", "pnlUsdc", "score", "volumeUsdc", "qualified", "rank"])),
         official: comp.official,
       };
@@ -377,6 +403,12 @@ if (comp && event.slug) {
   }
 }
 
+// a contest worked out after its end is kept as it is, with its names and pictures
+if (comp && comp.slug && comp.end && now > comp.end + 36e5 && comp.board) {
+  state.events[comp.slug] = { ...comp, users: Object.fromEntries(comp.rows.map(([u]) => [u, state.meta[u] || ["", 0, ""]]).concat((comp.board.items || []).map((it) => [it.username, state.meta[it.username] || ["", 0, ""]]))) };
+  console.log(`contest ${comp.slug} is over: kept`);
+}
+
 const listed = new Set([...Object.values(state.days).flatMap((rows) => rows.map(([u]) => u)), ...(comp ? comp.rows.map(([u]) => u) : [])]);
 for (const u of Object.keys(state.meta)) if (!listed.has(u)) delete state.meta[u];
 
@@ -389,9 +421,11 @@ const out = {
   updatedAt: Date.now(), // when the run finished, not when it started: a run on GitHub can take minutes
   today,
   event: comp,
+  events: Object.fromEntries([...Object.entries(state.events).map(([k, e]) => [k, { ...e, users: undefined }]), ...(comp && comp.slug ? [[comp.slug, comp]] : [])]),
+  contests: hub || state.hub || [],
   // private profiles that traded today: not ranked, but the page says how many there are
   hidden: Object.values(state.users).filter((s) => s.p && Object.keys(s.f).some((id) => state.rounds[id] && dayOf(state.rounds[id][0]) === today)).length,
-  users: Object.fromEntries([...names].map((u) => [u, state.meta[u] || ["", 0, ""]])),
+  users: Object.assign({}, ...Object.values(state.events).map((e) => e.users || {}), Object.fromEntries([...names].map((u) => [u, state.meta[u] || ["", 0, ""]]))),
   days: shown.map((k) => ({ d: k, rows: state.days[k] })),
   todayRounds, // rounds anyone traded today, private profiles and the market maker included
   todaySpark,
